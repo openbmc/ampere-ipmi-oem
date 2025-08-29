@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2021 Ampere Computing LLC
+ * Copyright (c) 2018-2025 Ampere Computing LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,13 +16,20 @@
 
 #include "oemcommands.hpp"
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+
 #include <boost/container/flat_map.hpp>
 #include <ipmid/api.hpp>
 #include <ipmid/types.hpp>
 #include <ipmid/utils.hpp>
-#include <phosphor-logging/log.hpp>
+#include <nlohmann/json.hpp>
+#include <phosphor-logging/lg2.hpp>
 
 #include <cstdlib>
+#include <fstream>
 
 using namespace phosphor::logging;
 
@@ -35,10 +42,29 @@ using FruObjectType = boost::container::flat_map<
         std::string,
         boost::container::flat_map<std::string, BasicVariantType>>>;
 
+static std::vector<std::string> scpRWPath = {
+    "/sys/bus/platform/devices/smpro-misc.2.auto/reg",
+    "/sys/bus/platform/devices/smpro-misc.5.auto/reg",
+};
+
+/*
+ * The Power Limit configuration, it includes Power Limit configuration of SOC
+ * and DIMM ...
+ *   - SoC configuration is stored in "SoC" property.
+ *   - DIMM configuration is stored in "DIMM" property.
+ */
+static nlohmann::json powerLimitJsonData;
+
 constexpr static const char* fruDeviceServiceName =
     "xyz.openbmc_project.FruDevice";
 
 constexpr static const char* chassisTypeRackMount = "23";
+constexpr static const char* pldmService = "xyz.openbmc_project.PLDM";
+constexpr static const char* pldmSensorValInterface =
+    "xyz.openbmc_project.Sensor.Value";
+constexpr static const char* pldmSensorValPro = "Value";
+constexpr static const char* pldmSensorMaxValPro = "MaxValue";
+constexpr static const char* pldmSensorMinValPro = "MinValue";
 
 static inline auto response(uint8_t cc)
 {
@@ -50,14 +76,28 @@ static inline auto responseFailure()
     return response(responseFail);
 }
 
+static inline auto responseInvalidFanNumber()
+{
+    return response(responseInvalidFanNum);
+}
+
+static inline auto responseSetFanErrorThermalCtlNotDisabled()
+{
+    return response(responseSetFanError);
+}
+
 /** @brief get Baseboard FRU's address
- *  @param - busIdx, address of I2C device
- *  @returns - true if successfully, false if fail
+ *
+ *  @param busIdx - Bus of I2C device
+ *  @param addr - Address of I2C device
+ *
+ *  @returns - true if successful, false if unsuccessful
  */
-[[maybe_unused]] static bool getBaseBoardFRUAddr(uint8_t& busIdx, uint8_t& addr)
+[[maybe_unused]] static bool getBaseBoardFRUAddr(uint16_t& busIdx,
+                                                 uint8_t& addr)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = NULL;
     FruObjectType fruObjects;
 
     /*
@@ -72,9 +112,9 @@ static inline auto responseFailure()
         return false;
     }
     sdbusplus::bus::bus dbus(bus);
-    auto mapperCall = dbus.new_method_call(fruDeviceServiceName, "/",
-                                           "org.freedesktop.DBus.ObjectManager",
-                                           "GetManagedObjects");
+    auto mapperCall = dbus.new_method_call(
+        fruDeviceServiceName, "/", "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects");
 
     try
     {
@@ -83,7 +123,7 @@ static inline auto responseFailure()
     }
     catch (sdbusplus::exception_t& e)
     {
-        log<level::ERR>("Fail to call GetManagedObjects method");
+        lg2::error("Fail to call GetManagedObjects method");
 
         sd_bus_unref(bus);
         return false;
@@ -113,7 +153,7 @@ static inline auto responseFailure()
                     (busProperty != fruDeviceInf->second.end()) &&
                     (addrProperty != fruDeviceInf->second.end()))
                 {
-                    busIdx = (uint8_t)std::get<uint32_t>(busProperty->second);
+                    busIdx = (uint16_t)std::get<uint32_t>(busProperty->second);
                     addr = (uint8_t)std::get<uint32_t>(addrProperty->second);
                     retVal = true;
                     break;
@@ -126,16 +166,19 @@ static inline auto responseFailure()
     return retVal;
 }
 
-/** @brief get Raw FRU's data
- *  @param - busIdx, address of I2C device.
- *         - fruData: data have been read
- *  @returns - true if successfully, false if fail
+/** @brief Get Raw FRU's data
+ *
+ *  @param busIdx   Bus of I2C device
+ *  @param addr     Address of I2C device
+ *  @param fruData  Data have been read
+ *
+ *  @returns - true if successful, false if unsuccessful
  */
-static bool getRawFruData(uint8_t busIdx, uint8_t addr,
+static bool getRawFruData(uint16_t busIdx, uint8_t addr,
                           std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = NULL;
     int ret = sd_bus_default_system(&bus);
 
     if (ret < 0)
@@ -161,7 +204,7 @@ static bool getRawFruData(uint8_t busIdx, uint8_t addr,
         }
         catch (sdbusplus::exception_t& e)
         {
-            log<level::ERR>("Fail to read Raw FRU data from system bus\n");
+            lg2::error("Fail to read Raw FRU data from system bus\n");
         }
     }
 
@@ -170,99 +213,224 @@ static bool getRawFruData(uint8_t busIdx, uint8_t addr,
     return retVal;
 }
 
-/** @brief update MAC address information in FRU data
- *  @param - fruData: FRU data
- *         - macAddress: MAC address information
- *  @returns - true if successfully, false if fail
+/** @brief Update MAC address information in FRU data
+ *
+ *  @param fruData - FRU data
+ *  @param macAddress - MAC address information
+ *
+ *  @returns - true if successful, false if unsuccessful
  */
-static bool updateMACAddrInFRU(std::vector<uint8_t>& fruData,
-                               std::vector<uint8_t> macAddress)
+static bool updateMACAddInFRU(std::vector<uint8_t>& fruData,
+                              std::vector<uint8_t> macAddress)
 {
     bool retVal = false;
-    uint32_t areaOffset = fruData[3] * 8; /* Board area start offset */
-    char macAddressStr[18];
-    uint32_t boardLeng = 0;
+    bool shiftFlag = false; /*If shifting is needed*/
+    uint32_t boardInfoAreaOffset = fruData[fru::commonHeader::boardOffset] * 8;
+    uint32_t boardInfoAreaLength = fruData[boardInfoAreaOffset + 1] * 8;
     uint8_t checkSumVal = 0;
+    uint32_t fieldOffset, shiftOffset = 0;
+    int shiftSpace = 0; /*The byte length (signed) that the remaining fruData
+                           will be shifted by*/
+    char macAddressStr[fru::board::macAddressLength + 1];
+    std::vector<uint8_t>
+        shiftBuffer; /*Buffer to temporarily save data to be shifted*/
 
     /*
      * Update MAC address at first custom field of Board Information Area.
      */
-    if (areaOffset != 0)
+    if (boardInfoAreaOffset != 0)
     {
         /*
          * The Board Manufacturer type/length byte is stored
          * at byte 0x06 of Board area.
          */
-        uint32_t fieldOffset = areaOffset + 6;
-
+        fieldOffset = boardInfoAreaOffset + fru::board::manuNameOffset;
         /*
          * Scan all 5 predefined fields of Board area to jump to
          * first Custom field.
          */
-        for (uint32_t i = 0; i < 5; i++)
+        for (uint32_t i = 0; i < fru::board::predefinedFieldNum; i++)
         {
-            fieldOffset += (fruData[fieldOffset] & 0x3f) + 1;
+            fieldOffset += (fruData[fieldOffset] & fru::fieldLengthByteMask) +
+                           1;
         }
 
-        /*
-         * Update the MAC address information when type/length is not
-         * EndOfField byte and the length of Custom field is 17.
-         */
-        if ((fruData[fieldOffset] != 0xc1) &&
-            ((uint8_t)17 == (fruData[fieldOffset] & (uint8_t)0x3f)))
+        shiftOffset = fieldOffset;
+
+        if (fruData[fieldOffset] !=
+            fru::endOfFieldByte) // not C1 - not EndOfField
         {
-            sprintf(macAddressStr, "%02X:%02X:%02X:%02X:%02X:%02X",
-                    macAddress[0], macAddress[1], macAddress[2], macAddress[3],
-                    macAddress[4], macAddress[5]);
-
-            /*
-             * Update 17 bytes of MAC address information
-             */
-            fieldOffset++;
-            for (uint32_t i = 0; i < 17; i++)
+            uint8_t boardExtraOneFieldLength =
+                fruData[fieldOffset] & fru::fieldLengthByteMask;
+            if (!boardExtraOneFieldLength)
             {
-                fruData[fieldOffset + i] = macAddressStr[i];
+                /* Board Extra 1 field length is 0: add MAC address and transit
+                 * the data from the 2nd Board Extra field */
+                shiftOffset++;
+                shiftFlag = true;
             }
-
-            /*
-             * Re-caculate the checksum of Board Information Area.
-             */
-            boardLeng = fruData[areaOffset + 1] * 8;
-            for (uint32_t i = 0; i < boardLeng - 1; i++)
+            else if (boardExtraOneFieldLength != fru::board::macAddressLength)
             {
-                checkSumVal += fruData[areaOffset + i];
+                /*
+                 * MAC address in Board Extra 1 is invalid:
+                 * Add MAC address and transit the data from the new shift
+                 * offset which is the byte next to the end of the board extra
+                 * fields (padding fields are not included); The invalid field
+                 * will be overridden;
+                 */
+                shiftOffset += boardExtraOneFieldLength + 1;
+                shiftFlag = true;
             }
-
-            checkSumVal = ~checkSumVal + 1;
-            fruData[areaOffset + boardLeng - 1] = checkSumVal;
-
-            retVal = true;
         }
         else
         {
-            phosphor::logging::log<phosphor::logging::level::ERR>(
-                "FRU does not include MAC address information");
+            /* There is no Board Extra field: add MAC address and transit the
+             * data */
+            shiftFlag = true;
         }
     }
     else
     {
         phosphor::logging::log<phosphor::logging::level::ERR>(
             "FRU does not include Board Information Area");
+        return retVal;
+    }
+    if (shiftFlag)
+    {
+        shiftSpace = fru::board::macAddressLength + 1 -
+                     (shiftOffset - fieldOffset);
+        shiftBuffer.assign(fruData.begin() + shiftOffset, fruData.end());
+        /*Resize fruData vector to the end of MAC address field*/
+        fruData.resize(fieldOffset + fru::board::macAddressLength + 1);
     }
 
+    /* Update the Board Extra 1 field type/length byte */
+    fruData[fieldOffset] = fru::board::macAddressLength | fru::fieldTypeMask;
+    sprintf(macAddressStr, "%02X:%02X:%02X:%02X:%02X:%02X", macAddress[0],
+            macAddress[1], macAddress[2], macAddress[3], macAddress[4],
+            macAddress[5]);
+    /*
+     * Update 17 bytes of MAC address information
+     */
+    for (uint32_t i = 0; i < fru::board::macAddressLength; i++)
+    {
+        fruData[fieldOffset + 1 + i] = macAddressStr[i];
+    }
+
+    if (shiftFlag)
+    {
+        /* shiftSpace has to be divisible by 8 */
+        if (shiftSpace % 8)
+        {
+            /*Number of bytes to be removed to compensate shiftSpace*/
+            uint32_t shiftRedundancy =
+                shiftSpace >= 0 ? shiftSpace % 8 : 8 - std::abs(shiftSpace % 8);
+            uint32_t zeroCount = 0, boardInfoAreaRemainingLength =
+                                        boardInfoAreaLength -
+                                        (shiftOffset - boardInfoAreaOffset);
+            uint8_t paddingOffset = 0;
+            if (shiftBuffer[paddingOffset] != fru::endOfFieldByte)
+            {
+                /*
+                 * There are likely more than 1 board extra fields
+                 * Look for the end of Board Extra fields
+                 */
+                while (shiftBuffer[paddingOffset] != 0xc1)
+                {
+                    paddingOffset += (shiftBuffer[paddingOffset] &
+                                      fru::fieldLengthByteMask) +
+                                     1;
+                }
+                paddingOffset++;
+            }
+
+            /* Enlist the zero elements for shiftRedundancy compensation */
+            zeroCount = boardInfoAreaRemainingLength - paddingOffset - 1;
+            if (zeroCount >= shiftRedundancy)
+            {
+                shiftBuffer.erase(shiftBuffer.begin() + paddingOffset,
+                                  shiftBuffer.begin() + paddingOffset +
+                                      shiftRedundancy);
+                shiftSpace -= shiftRedundancy;
+            }
+            /* Use zero padding if shift redundancy can not be compensated */
+            else
+            {
+                /*Number of bytes to be added to complement shiftSpace*/
+                uint32_t shiftPadding = shiftSpace >= 0 ? 8 - (shiftSpace % 8)
+                                                        : std::abs(shiftSpace);
+                shiftSpace += shiftPadding;
+                /*Pad zero to the padding field of Board Info Area*/
+                shiftBuffer.insert(shiftBuffer.begin() +
+                                       boardInfoAreaRemainingLength - 1,
+                                   shiftPadding, 0x00);
+            }
+        }
+
+        /* Re-calculate Board Info Area length
+        Board Info Area Start offset stays the same */
+        boardInfoAreaLength += shiftSpace;
+        fruData[boardInfoAreaOffset + 1] = (uint8_t)boardInfoAreaLength / 8;
+
+        uint32_t productInfoAreaOffset =
+            fruData[fru::commonHeader::productOffset] * 8;
+        if (productInfoAreaOffset)
+        {
+            /* Re-calculate Product Info Area Starting Offset */
+            fruData[fru::commonHeader::productOffset] += shiftSpace / 8;
+        }
+
+        uint32_t multiRecAreaOffset =
+            fruData[fru::commonHeader::multiRecOffset] * 8;
+        if (multiRecAreaOffset)
+        {
+            /* Re-calculate Multi-Record Area Starting Offset */
+            fruData[fru::commonHeader::multiRecOffset] += shiftSpace / 8;
+        }
+        /*
+         * Re-caculate the checksum of Common Header Area.
+         */
+        if (productInfoAreaOffset || multiRecAreaOffset)
+        {
+            for (uint32_t i = 0; i < fru::commonHeader::length - 1; i++)
+            {
+                checkSumVal += fruData[i];
+            }
+            checkSumVal = ~checkSumVal + 1;
+            fruData[fru::commonHeader::length - 1] = checkSumVal;
+        }
+
+        /* Re-insert the shiftBuffer to the fruData vector */
+        fruData.insert(fruData.end(), shiftBuffer.begin(), shiftBuffer.end());
+    }
+    /*
+     * Re-caculate the checksum of Board Information Area.
+     */
+    checkSumVal = 0;
+    for (uint32_t i = 0; i < boardInfoAreaLength - 1; i++)
+    {
+        checkSumVal += fruData[boardInfoAreaOffset + i];
+    }
+    checkSumVal = ~checkSumVal + 1;
+    fruData[boardInfoAreaOffset + boardInfoAreaLength - 1] = checkSumVal;
+
+    retVal = true;
     return retVal;
 }
 
 /** @brief write FRU data to EEPROM
- *  @param - busIdx and address of I2C device.
- *         - fruData: FRU data
- *  @returns - true if successfully, false if fail
+ *
+ *  @param busIdx Bus of I2C device
+ *  @param addr  - Address of I2C device
+ *  @param fruData - FRU data
+ *
+ *  @returns true if successful, false if unsuccessful
  */
-static bool writeFruData(uint8_t busIdx, uint8_t addr,
+static bool writeFruData(uint16_t busIdx, uint8_t addr,
                          std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = NULL;
     int ret = sd_bus_default_system(&bus);
 
     if (ret < 0)
@@ -287,7 +455,7 @@ static bool writeFruData(uint8_t busIdx, uint8_t addr,
         }
         catch (sdbusplus::exception_t& e)
         {
-            log<level::ERR>("Fail to Write FRU data via system bus\n");
+            lg2::error("Fail to Write FRU data via system bus\n");
         }
     }
 
@@ -297,7 +465,9 @@ static bool writeFruData(uint8_t busIdx, uint8_t addr,
 }
 
 /** @brief execute a command and get the output of the command
- *  @param[in] the command
+ *
+ *  @param[in] cmd - the command
+ *
  *  @returns output of the command
  */
 std::string exec(const char* cmd)
@@ -311,8 +481,9 @@ std::string exec(const char* cmd)
     try
     {
         /* Reads a line from the specified stream and stores it */
-        while (fgets(buffer, sizeof buffer, pipe) != nullptr) {
-          result += buffer;
+        while (fgets(buffer, sizeof buffer, pipe) != NULL)
+        {
+            result += buffer;
         }
     }
     catch (...)
@@ -325,8 +496,32 @@ std::string exec(const char* cmd)
     return result;
 }
 
-/** @brief implements sync RTC time to BMC commands
- *  @param - None
+/** @brief Parse SoC/DIMM power limit configuration
+ */
+static void parsePowerLimitCfg()
+{
+    const static std::string pwrLimitCfgFile =
+        "/usr/share/ipmi-providers/power_limit.json";
+    std::ifstream cfgFile(pwrLimitCfgFile);
+
+    if (!cfgFile.is_open())
+    {
+        lg2::info("Can not open the Power Limit configuration file");
+        return;
+    }
+
+    try
+    {
+        powerLimitJsonData = nlohmann::json::parse(cfgFile, nullptr, false);
+    }
+    catch (const nlohmann::json::parse_error& e)
+    {
+        lg2::error("Can not parse the Power Limit configuration file");
+    }
+}
+
+/** @brief Implements sync RTC time to BMC commands
+ *
  *  @returns IPMI completion code.
  */
 ipmi::RspType<> ipmiSyncRTCTimeToBMC()
@@ -343,8 +538,8 @@ ipmi::RspType<> ipmiSyncRTCTimeToBMC()
         cmdOutput = exec(cmd.c_str());
         if (cmdOutput.empty())
         {
-            log<level::INFO>("Can not set system time while the mode is NTP");
-            return responseFailure();
+            lg2::info("Can not set system time while the mode is NTP");
+            return ipmi::responseSuccess();
         }
         else
         {
@@ -352,33 +547,274 @@ ipmi::RspType<> ipmiSyncRTCTimeToBMC()
             ret = system("hwclock --hctosys");
             if (ret == -1)
             {
-                log<level::INFO>("Can not set the system time");
-                return responseFailure();
+                lg2::error("Can not set system time");
             }
         }
     }
     catch (const std::exception& e)
     {
-        log<level::ERR>(e.what());
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseSuccess();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+ipmi::RspType<> ipmiDocmdConfigureUartSwitch(uint8_t consPort, uint8_t dirSw)
+{
+    int ret;
+    try
+    {
+        std::string cmd = "";
+        /* Convert uint8 to string */
+        consPort = consPort + 1;
+        std::string nConsPort = std::to_string(consPort);
+        std::string nDirSw = std::to_string(dirSw);
+
+        /*
+        Do command /usr/sbin/ampere_uartmux_ctrl.sh <Console Port> <Direction>
+        Example of CPU console: ipmitool raw 0x3c 0xb0 0x00 0x01
+        */
+        cmd = "/usr/sbin/ampere_uartmux_ctrl.sh " + nConsPort + " " + nDirSw;
+        ret = std::system(cmd.c_str());
+        if (ret == -1)
+        {
+            lg2::error("Can not config UART switch");
+        }
+    }
+    catch (const std::exception& e)
+    {
         return responseFailure();
     }
 
     return ipmi::responseSuccess();
 }
 
-/** @brief implements ipmi oem command edit MAC address
- *  @param - new macAddress
+/** @brief Implements command to read SCP register.
+ *
+ *  @param path - register path
+ *  @param offsetR - register offset
+ *
+ *  @returns - 2 bytes value.
+ */
+std::optional<std::uint16_t> scpReadRegisterMap(std::string path,
+                                                uint8_t offsetR)
+{
+    uint16_t addrInt;
+    std::fstream file;
+
+    try
+    {
+        file.open(path, std::ios::in);
+        if (!file.is_open())
+        {
+            return std::nullopt;
+        }
+        file.seekg(offsetR, std::ios::beg);
+        file.read((char*)(&addrInt), 2);
+        file.close();
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Can not read register map");
+        return std::nullopt;
+    }
+
+    return addrInt;
+}
+
+/** @brief Implements command to write SCP register
+ *
+ *  @param path - register path
+ *  @param offsetW - register offset
+ *  @param dataW - data to write
+ */
+static bool scpWriteRegisterMap(std::string path, uint8_t offsetW,
+                                uint16_t dataW)
+{
+    std::fstream file;
+
+    try
+    {
+        file.open(path, std::ios::out);
+        if (!file.is_open())
+        {
+            return false;
+        }
+        file.seekg(offsetW, std::ios::beg);
+        file.write((char*)(&dataW), 2);
+        file.close();
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Can not write register map");
+        return false;
+    }
+
+    return true;
+}
+
+/** @brief Implements ipmi oem command to read SCP register
+ *
+ *  @param cpuIndex - CPU index
+ *  @param offsetR - register offset
+ *
+ *  @returns - register value.
+ */
+auto ipmiDocmdScpReadRegisterMap(uint8_t cpuIndex, uint8_t offsetR)
+    -> ipmi::RspType<uint8_t, uint8_t>
+{
+    std::optional<std::uint16_t> addr;
+
+    if (cpuIndex >= scpRWPath.size())
+    {
+        return responseFailure();
+    }
+    addr = scpReadRegisterMap(scpRWPath[cpuIndex], offsetR);
+    if (addr == std::nullopt)
+    {
+        return responseFailure();
+    }
+
+    return ipmi::responseSuccess((uint8_t)(addr.value() & 0xff),
+                                 (uint8_t)(addr.value() >> 8));
+}
+
+/** @brief Implements ipmi oem command write scp register
+ *
+ *  @param cpuIndex - CPU index
+ *  @param offsetW - register offset
+ *  @param lowByte - Data byte 0
+ *  @param highByte - Data byte 1
+ *
+ *  @returns - Fail or Success.
+ */
+ipmi::RspType<> ipmiDocmdScpWriteRegisterMap(uint8_t cpuIndex, uint8_t offsetW,
+                                             uint8_t lowByte, uint8_t highByte)
+{
+    if (cpuIndex >= scpRWPath.size())
+    {
+        return responseFailure();
+    }
+    if (!scpWriteRegisterMap(scpRWPath[cpuIndex], offsetW,
+                             (((uint16_t)lowByte) | ((uint16_t)highByte << 8))))
+    {
+        return responseFailure();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+static nlohmann::json networkCfgStr;
+/**
+ *  @brief Implements function to update MAC Address to network configure
+ *
+ *  @param macAddress - the new MAC address
+ *
+ *  @returns true on success, or false on failure.
+ */
+static bool updateMacAddrToNetworkCfg(std::vector<uint8_t> macAddress)
+{
+    std::string line;
+    char results[18];
+    bool found = false;
+    std::string ethInfStr;
+    std::string fileContent;
+    std::string updatedContent;
+
+    /* Convert MAC Address to String */
+    sprintf(results, "%02x:%02x:%02x:%02x:%02x:%02x", macAddress[0],
+            macAddress[1], macAddress[2], macAddress[3], macAddress[4],
+            macAddress[5]);
+    std::string newMacAddr(results);
+
+    std::vector<std::pair<std::string, std::string>> macSetEnv = {
+        {"eth0", "fw_setenv ethaddr " + newMacAddr},
+        {"eth1", "fw_setenv eth1addr " + newMacAddr}};
+
+    /* Get the Network Interface ethX from json config file */
+    std::string filePath = "/usr/share/network/config.json";
+    std::ifstream jsonCfgFile(filePath);
+    if (!jsonCfgFile.is_open())
+    {
+        lg2::error("{FILEPATH} file doesn't exist or unable to open",
+                   "FILEPATH", filePath);
+        return false;
+    }
+
+    nlohmann::json jsonData;
+    jsonCfgFile >> jsonData;
+    jsonCfgFile.close();
+    for (const auto& item : jsonData.items())
+    {
+        ethInfStr = item.key();
+        break;
+    }
+
+    /* Update MAC Address for Uboot Enviroment */
+    for (const auto& pair : macSetEnv)
+    {
+        if (pair.first == ethInfStr)
+        {
+            int setMacEnv = system(pair.second.c_str());
+            if (setMacEnv != 0)
+            {
+                lg2::error("Failed to set u-boot variable for {ETHINF}",
+                           "ETHINF", ethInfStr);
+                return false;
+            }
+            break;
+        }
+    }
+
+    /* Update MAC Address for Network Configure */
+    filePath = "/etc/systemd/network/00-bmc-" + ethInfStr + ".network";
+    std::ifstream netCfgFile(filePath);
+    if (!netCfgFile.is_open())
+    {
+        lg2::error("{FILEPATH} file doesn't exist or unable to open",
+                   "FILEPATH", filePath);
+        return false;
+    }
+
+    fileContent = std::string((std::istreambuf_iterator<char>(netCfgFile)),
+                              std::istreambuf_iterator<char>());
+    netCfgFile.close();
+    std::istringstream stream(fileContent);
+    while (std::getline(stream, line))
+    {
+        if (line.find("MACAddress=") != std::string::npos)
+        {
+            line = "MACAddress=" + newMacAddr;
+            found = true;
+        }
+        updatedContent += line + "\n";
+    }
+    if (found)
+    {
+        std::ofstream file(filePath);
+        file << updatedContent;
+        file.close();
+    }
+
+    return true;
+}
+
+/** @brief Implements ipmi oem command edit MAC address
+ *
+ *  @param macAddress - new MAC address
+ *
  *  @returns - Fail or Success.
  */
 ipmi::RspType<uint8_t> ipmiDocmdSetMacAddress(std::vector<uint8_t> macAddress)
 {
     std::vector<uint8_t> fruData;
-    uint8_t busIdx = 0;
+    uint16_t busIdx = 0;
     uint8_t addrss = 0;
 
     if (macAddress.size() != 6)
     {
-        log<level::ERR>("new MAC address is invalid");
+        lg2::error("new MAC address is invalid");
         return responseFailure();
     }
 
@@ -390,41 +826,1120 @@ ipmi::RspType<uint8_t> ipmiDocmdSetMacAddress(std::vector<uint8_t> macAddress)
     /* Calculate BUS and Address of FRU device that includes MAC address */
     if (!getBaseBoardFRUAddr(busIdx, addrss))
     {
-        log<level::ERR>(
-            "Can not get the bus and address of baseboard FRU device");
+        lg2::error("Can not get the bus and address of baseboard FRU device");
         return responseFailure();
     }
 #endif
 
     if (!getRawFruData(busIdx, addrss, fruData))
     {
-        log<level::ERR>("Can not get raw FRU data");
+        lg2::error("Can not get raw FRU data");
         return responseFailure();
     }
 
-    if (!updateMACAddrInFRU(fruData, macAddress))
+    if (!updateMACAddInFRU(fruData, macAddress))
     {
-        log<level::ERR>("Can not update MAC address");
+        lg2::error("Can not update MAC address");
         return responseFailure();
     }
 
     if (!writeFruData(busIdx, addrss, fruData))
     {
-        log<level::ERR>("Can not Write FRU data");
+        lg2::error("Can not Write FRU data");
         return responseFailure();
     }
 
+    /* Update New MAC Address To Network Configure */
+    updateMacAddrToNetworkCfg(macAddress);
+
     return ipmi::responseSuccess(macAddress.size());
+}
+
+/** @brief Checks whether ampere_fanctrl.sh script exists.
+ *
+ *  @returns IPMI completion code: 0x00: exist, 0x01: Does not exist.
+ */
+static bool checkFanCtrlScriptExist()
+{
+    /* Check ampere_fanctrl.sh script is exist */
+    if (!access(fanCtrlScript.c_str(), F_OK))
+        return 0;
+    else
+        return 1;
+}
+
+/** @brief Implements get fan status function
+ *
+ *  @returns IPMI completion code: 0x00: enabled, 0x01: disabled
+ */
+static bool getFanStatus()
+{
+    std::string cmd;
+    int fanStt;
+
+    /* Check status of the fan service */
+    cmd = "ampere_fanctrl.sh getstatus";
+    fanStt = system(cmd.c_str());
+    if (WEXITSTATUS(fanStt) == 0)
+        return 0;
+    else
+        return 1;
+}
+
+/** @brief Implements get fan status command
+ *
+ *  @returns IPMI completion code: 0x00: enabled, 0x01: disabled
+ */
+ipmi::RspType<uint8_t> ipmiGetFanControlStatus()
+{
+    try
+    {
+        /* Check ampere_fanctrl.sh script is exist */
+        if (checkFanCtrlScriptExist() == fileNotExists)
+        {
+            lg2::error("Error: ampere_fanctrl.sh script is not exist");
+            return ipmi::responseUnspecifiedError();
+        }
+        /* Check status of the fan service */
+        if (getFanStatus() == responseEnabled)
+        {
+            /* The status of the fan service is active */
+            lg2::info("Fan speed control is enabled");
+            return ipmi::responseSuccess(responseEnabled);
+        }
+        else
+        {
+            /* The status of the fan service is inactive */
+            lg2::info("Fan speed control is disabled");
+            return ipmi::responseSuccess(responseDisabled);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseResponseError();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implements set fan status command
+ *
+ *  @param status - 0x00: enabled, 0x01: disabled
+ *
+ *  @returns IPMI completion code: 0x00: enabled, 0x01: disabled
+ */
+ipmi::RspType<uint8_t> ipmiSetFanControlStatus(uint8_t status)
+{
+    std::string cmd;
+    int ret;
+    try
+    {
+        /* Check ampere_fanctrl.sh script is exist */
+        if (checkFanCtrlScriptExist() == fileNotExists)
+        {
+            lg2::error("Error: ampere_fanctrl.sh script is not exist");
+            return ipmi::responseUnspecifiedError();
+        }
+
+        /* Enable/Disable the fan speed control */
+        lg2::info("Enable/Disable Fan speed control service");
+        cmd = "ampere_fanctrl.sh setstatus " + std::to_string(status);
+        ret = std::system(cmd.c_str());
+        if (ret == -1)
+        {
+            lg2::error("Error: can not set fan control status");
+        }
+        return ipmi::responseSuccess(status);
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseResponseError();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implements set fan status command
+ *
+ *  @param fanNumber - Which fan to set
+ *  @param speed - new speed
+ *
+ *  @returns IPMI completion code: 0x00: enabled, 0x01: disabled
+ */
+ipmi::RspType<uint8_t> ipmiSetFanSpeed(uint8_t fanNumber, uint8_t speed)
+{
+    std::string cmd = "";
+    std::string fanNumberStr;
+    std::string speedStr;
+    int setFanStt;
+
+    try
+    {
+        /* Check the PWM duty cycle is valid */
+        if ((speed < 1) || (speed > 100))
+        {
+            lg2::error("Error: Invalid PWM duty cycle");
+            return ipmi::responseUnspecifiedError();
+        }
+
+        /* Check the Fan speed control status */
+        if (getFanStatus() == responseEnabled)
+        {
+            lg2::error("Error: can not set Fan speed because thermal "
+                       "control is not disabled");
+            return responseSetFanErrorThermalCtlNotDisabled();
+        }
+
+        /* Check ampere_fanctrl.sh script is exist */
+        if (checkFanCtrlScriptExist() == fileNotExists)
+        {
+            lg2::error("Error: ampere_fanctrl.sh script is not exist");
+            return ipmi::responseUnspecifiedError();
+        }
+
+        fanNumberStr = std::to_string(fanNumber);
+        speedStr = std::to_string(speed);
+        /* Call ampere_fanctrl.sh script for setting fan speed */
+        cmd = "ampere_fanctrl.sh setspeed " + fanNumberStr + " " + speedStr;
+        setFanStt = system(cmd.c_str());
+        if (WEXITSTATUS(setFanStt) == 1)
+        {
+            lg2::error("Error: Invalid fan number");
+            return responseInvalidFanNumber();
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseUnspecifiedError();
+    }
+
+    return ipmi::responseSuccess(responseEnabled);
+}
+
+/** @brief Implements set firmware in-band update status
+ *
+ *  @param ctx - shared_ptr to an IPMI context struct
+ *  @param updateStatus 0x00: Update Started
+ *                      0x01: Update Completed with success
+ *                      0x02: Update Completed with failure
+ *  @param updateType 0x00: Update entire Host FW
+ *                    0x01: Update RO regions of Host FW
+ *                          (preserve RW regions)
+ *                    0x02: Update RO regions of Host FW
+ *                          (clear RW regions)
+ *
+ *  @returns IPMI completion code: 0x00: success, 0xD6: Handle command failure
+ */
+ipmi::RspType<> ipmiSetFWInbandUpdateStatus(
+    ipmi::Context::ptr ctx, uint8_t updateStatus, uint8_t updateType)
+{
+    ipmi::ChannelInfo chInfo;
+
+    try
+    {
+        getChannelInfo(ctx->channel, chInfo);
+    }
+    catch (sdbusplus::exception_t& e)
+    {
+        phosphor::logging::log<phosphor::logging::level::ERR>(
+            "ipmiSetFWInbandUpdateStatus: Failed to get Channel Info",
+            phosphor::logging::entry("MSG: %s", e.description()));
+        return ipmi::responseUnspecifiedError();
+    }
+    if (chInfo.mediumType !=
+        static_cast<uint8_t>(ipmi::EChannelMediumType::smbusV20))
+    {
+        phosphor::logging::log<phosphor::logging::level::ERR>(
+            "ipmiSetFWInbandUpdateStatus: Error - supported only in SSIF "
+            "interface");
+        return ipmi::responseCommandNotAvailable();
+    }
+
+    try
+    {
+        /* Check update status */
+        if (updateStatus != FWUpdateStarted &&
+            updateStatus != FWUpdateSuccess && updateStatus != FWUpdateFailure)
+        {
+            lg2::error("Error: Invalid FW inband update status");
+            return ipmi::responseCommandDisabled();
+        }
+
+        /* Check update type */
+        if (updateType != FWUpdateEntireHostFW &&
+            updateType != FWUpdatePreserveRW && updateType != FWUpdateClearRW)
+        {
+            lg2::error("Error: Invalid FW inband update type");
+            return ipmi::responseCommandDisabled();
+        }
+
+        /* Create the SEL log */
+        if (updateStatus == FWUpdateStarted || updateStatus == FWUpdateSuccess)
+        {
+            /* Create an Ampere OK SEL event */
+            std::string messageStr = "Firmware In-band Update Status: " +
+                                     FWUpdateStatusStr[updateStatus] +
+                                     " with " + FWUpdateTypeStr[updateType];
+            std::string redfishMsgId("OpenBMC.0.1.AmpereEvent");
+            sd_journal_send("REDFISH_MESSAGE_ID=%s", redfishMsgId.c_str(),
+                            "REDFISH_MESSAGE_ARGS=%s", messageStr.c_str(),
+                            NULL);
+        }
+        else
+        {
+            /* Create an Ampere Warning SEL event */
+            std::string messageStr = FWUpdateStatusStr[updateStatus] +
+                                     " with " + FWUpdateTypeStr[updateType];
+            std::string redfishMsgId("OpenBMC.0.1.AmpereWarning");
+            sd_journal_send("REDFISH_MESSAGE_ID=%s", redfishMsgId.c_str(),
+                            "REDFISH_MESSAGE_ARGS=%s,%s",
+                            "Firmware In-band Update Status",
+                            messageStr.c_str(), NULL);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseCommandDisabled();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implements set Host Firmware Revision command
+ *
+ *  @param ctx - shared_ptr to an IPMI context struct
+ *  @param fwMajor - major firmware version
+ *  @param fwMinor - minor firmware version
+ *  @param fwAux1st - 1st aux firmware version byte
+ *  @param fwAux2nd - 2nd aux firmware version byte
+ *  @param fwAux3rd - 3rd aux firmware version byte
+ *  @param fwAux4th - 4th aux firmware version byte
+ *
+ *  @returns IPMI completion code: 0x00: success
+ */
+ipmi::RspType<uint8_t> ipmiSetHostFWRevision(
+    ipmi::Context::ptr ctx, uint8_t fwMajor, uint8_t fwMinor, uint8_t fwAux1st,
+    uint8_t fwAux2nd, uint8_t fwAux3rd, uint8_t fwAux4th)
+{
+    ipmi::ChannelInfo chInfo;
+
+    try
+    {
+        getChannelInfo(ctx->channel, chInfo);
+    }
+    catch (sdbusplus::exception_t& e)
+    {
+        phosphor::logging::log<phosphor::logging::level::ERR>(
+            "ipmiSetHostFWRevision: Failed to get Channel Info",
+            phosphor::logging::entry("MSG: %s", e.description()));
+        return ipmi::responseUnspecifiedError();
+    }
+    if (chInfo.mediumType !=
+        static_cast<uint8_t>(ipmi::EChannelMediumType::smbusV20))
+    {
+        phosphor::logging::log<phosphor::logging::level::ERR>(
+            "ipmiSetHostFWRevision: Error - supported only in SSIF interface");
+        return ipmi::responseCommandNotAvailable();
+    }
+
+    try
+    {
+        auto bus = getSdBus();
+        try
+        {
+            std::vector<uint8_t> dataIn;
+            uint8_t i;
+            std::string hostFWRevision = "";
+            char hexStr[3];
+
+            /* Convert Host Firmware Revision to string format */
+            dataIn = {fwMajor, fwMinor, fwAux4th, fwAux3rd, fwAux2nd, fwAux1st};
+
+            for (i = 0; i < dataIn.size(); i++)
+            {
+                sprintf(hexStr, "%02x", dataIn[i]);
+                hostFWRevision = hostFWRevision + hexStr;
+                if (i == 0 || i == 1)
+                    hostFWRevision += ".";
+            }
+            /* Set Host Firmware Revision to D-bus */
+            ipmi::setDbusProperty(*bus, hostFWService, hostFWObject, hostFWInf,
+                                  "Version", hostFWRevision);
+
+            /* Store Host Firmware Revision to file */
+            std::ofstream hostFwFile(hostFwRevisionFs.c_str());
+            hostFwFile << hostFWRevision;
+            hostFwFile.close();
+        }
+        catch (const std::exception& e)
+        {
+            lg2::error("ipmiSetHostFWRevision: can't set property");
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseUnspecifiedError();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implements check that ampere_pldm_effecter_trigger.sh script exists
+ *
+ *  @returns IPMI completion code: 0x00: exist, 0x01: Not exist.
+ */
+static bool checkPldmEffecterTriggerScriptExist()
+{
+    /* Check ampere_pldm_effecter_trigger.sh script is exist */
+    if (!access(pldmEffecterTriggerScript.c_str(), F_OK))
+        return 0;
+    else
+        return 1;
+}
+
+/** @brief Check ampere_scandump_mode.sh script exists
+ *
+ *  @returns IPMI completion code: 0x00: exist, 0x01: Not exist.
+ */
+static bool checkScandumpModeScriptExist()
+{
+    /* Check ampere_scandump_mode.sh script is exist */
+    if (!access(scandump::script.c_str(), F_OK))
+        return fileExists;
+    else
+        return fileNotExists;
+}
+
+/** @brief Implements Ampere IPMI OEM Command Trigger Host Firmware Crash Dump
+ *
+ *  @returns IPMI completion code: 0x00: Success
+ *                                       0xD6 = This platform does not support
+ *                                       0xFF: Error
+ */
+ipmi::RspType<uint8_t> ipmiTriggerHostFWCrashDump()
+{
+    int bertTriggerStt;
+    std::string cmd;
+    try
+    {
+        /* Check ampere_pldm_effecter_trigger.sh script is exist */
+        if (checkPldmEffecterTriggerScriptExist() == fileNotExists)
+        {
+            lg2::error("Error: ampere_pldm_effecter_trigger.sh "
+                       "script is not exist");
+            return ipmi::responseCommandDisabled();
+        }
+
+        /* Call ampere_pldm_effecter_trigger.sh script trigger crash dump.
+         * This script will trigger BERT error by setting value 2 to the
+         * S0_Effecter_201
+         */
+        cmd = pldmEffecterTriggerScript + " -s 0 BERTTrigger";
+        bertTriggerStt = system(cmd.c_str());
+        if (WEXITSTATUS(bertTriggerStt) == responseError)
+        {
+            lg2::error("Error: Can not Trigger BERT");
+            return ipmi::responseUnspecifiedError();
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("{ERROR}", "ERROR", e);
+        return ipmi::responseUnspecifiedError();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implement Set SoC power limit command
+ *
+ *  @param[in] ctx - shared_ptr to an IPMI context struct
+ *  @param[in] upper - Configured SoC power limit (upper)
+ *  @param[in] lower - Configured SoC power limit (lower)
+ *
+ *  @return IPMI completion code
+ *      - Competetion code:
+ *          0x00: Success
+ *          0xC7: Request Data length is invalid.
+ *          0xC9: Input value is out of range (greater or lesser than Socket
+ *                TDP).
+ *          0xD5: The BMC could not send the data to the host.
+ *          0xD6: This platform does not support.
+ *          0xFF: An error occurs.
+ */
+static ipmi::RspType<> setSoCPowerLimit([[maybe_unused]] ipmi::Context::ptr ctx,
+                                        uint8_t upper, uint8_t lower)
+{
+    ipmi::Cc completeCode = ipmi::ccSuccess;
+    uint16_t pwrLimit = ((uint16_t)upper << 8) | (uint16_t)lower;
+    bool supportFlg = false;
+
+    /*
+     * The SoC power limit is configured in "SoC" property
+     */
+    if (!powerLimitJsonData.is_discarded())
+    {
+        /*
+         * Depend on the platform, getting SoC power limit can be implemented by
+         * different solutions such as PLDM, SCP ...
+         * This function should be updated when new solution is provided.
+         */
+
+        /*
+         * Set power limit via PLDM's sensors
+         */
+        if ((powerLimitJsonData.contains("SoC")) &&
+            (powerLimitJsonData.at("SoC").contains("pldm")))
+        {
+            supportFlg = true;
+            auto pldmSensors = powerLimitJsonData.at("SoC").at("pldm");
+            auto sdBus = getSdBus();
+
+            if (pldmSensors.is_array())
+            {
+                /*
+                 * Each PLDM sensor has 2 properties:
+                 *     - objectPath: D-bus object path
+                 *     - requiredFlag: this sensor is mandatory or not
+                 */
+                for (const auto& entity : pldmSensors)
+                {
+                    std::string ojctPath;
+                    bool flag = true;
+
+                    try
+                    {
+                        ojctPath = entity.at("objectPath").get<std::string>();
+                        flag = entity.at("requiredFlag").get<bool>();
+                    }
+                    catch (const std::exception& e)
+                    {
+                        lg2::error(
+                            "Can not parse power limit configuration data");
+                        completeCode = ipmi::ccUnspecifiedError;
+                        break;
+                    }
+
+                    try
+                    {
+                        /*
+                         * Check the limit range of the sensor, if the
+                         * min/max value is "nan" then skip checking
+                         */
+                        double maxVal = std::get<double>(ipmi::getDbusProperty(
+                            *sdBus, pldmService, ojctPath.c_str(),
+                            pldmSensorValInterface, pldmSensorMaxValPro));
+
+                        double minVal = std::get<double>(ipmi::getDbusProperty(
+                            *sdBus, pldmService, ojctPath.c_str(),
+                            pldmSensorValInterface, pldmSensorMinValPro));
+
+                        if ((!std::isnan(maxVal) &&
+                             ((uint16_t)maxVal < pwrLimit)) ||
+                            (!std::isnan(minVal) &&
+                             ((uint16_t)minVal > pwrLimit)))
+                        {
+                            completeCode = ipmi::ccParmOutOfRange;
+                            break;
+                        }
+
+                        ipmi::setDbusProperty(
+                            *sdBus, pldmService, ojctPath.c_str(),
+                            pldmSensorValInterface, pldmSensorValPro,
+                            (double)pwrLimit);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        /*
+                         * If the setting dbus property are fail and this is
+                         * a mandatory sensor then request will be stopped.
+                         */
+                        if (true == flag)
+                        {
+                            lg2::error("Error: Can not set the power limit");
+                            completeCode = ipmi::ccCommandNotAvailable;
+                            break;
+                        }
+                        else
+                        {
+                            lg2::info("Info: Can not set the power limit");
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * This platform does not support any method to set SoC power limit
+     */
+    if (!supportFlg)
+    {
+        completeCode = ipmi::ccCommandDisabled;
+    }
+
+    return ipmi::response(completeCode);
+}
+
+/** @brief Implement get SoC power limit command
+ *
+ *  @param ctx - shared_ptr to an IPMI context struct
+ *
+ *  @return IPMI completion code plus response data
+ *      - Competetion code:
+ *          0x00: Success
+ *          0xD5: The BMC could not send the data to the host.
+ *          0xD6: This platform does not support.
+ *          0xFF: An error occurs.
+ *      - Current SoC power limit (upper)
+ *      - Current SoC power limit (lower)
+ */
+static ipmi::RspType<uint8_t, uint8_t> getSoCPowerLimit(ipmi::Context::ptr ctx)
+{
+    ipmi::Cc completeCode = ipmi::ccSuccess;
+    uint16_t pwrLimit = 0;
+    bool supportFlg = false;
+
+    /*
+     * The SoC power limit is configure in "SoC" property
+     */
+    if (!powerLimitJsonData.is_discarded())
+    {
+        /*
+         * Depend on the platform, getting SoC power limit can be implemented by
+         * different solutions such as PLDM, SCP ...
+         * This function should be updated when new solution is provided.
+         */
+
+        /*
+         * Get power limit via PLDM's sensors
+         */
+        if ((powerLimitJsonData.contains("SoC")) &&
+            (powerLimitJsonData.at("SoC").contains("pldm")))
+        {
+            supportFlg = true;
+            auto pldmSensors = powerLimitJsonData.at("SoC").at("pldm");
+
+            if (pldmSensors.is_array())
+            {
+                try
+                {
+                    /*
+                     * Each PLDM sensor has 2 properties:
+                     *     - objectPath: D-bus object path
+                     *     - requiredFlag: this sensor is mandatory or not
+                     */
+                    for (const auto& entity : pldmSensors)
+                    {
+                        std::string ojctPath =
+                            entity.at("objectPath").get<std::string>();
+                        bool flag = entity.at("requiredFlag").get<bool>();
+                        double dbusVal = 0;
+                        boost::system::error_code ec = ipmi::getDbusProperty(
+                            ctx, pldmService, ojctPath.c_str(),
+                            pldmSensorValInterface, pldmSensorValPro, dbusVal);
+
+                        /*
+                         * If the setting dbus property are fail and this is a
+                         * mandatory sensor then request will be stopped.
+                         */
+                        if (ec)
+                        {
+                            if (true == flag)
+                            {
+                                lg2::error(
+                                    "Error: Can not get the power limit");
+                                completeCode = ipmi::ccCommandNotAvailable;
+                                break;
+                            }
+                            else
+                            {
+                                lg2::info("Info: Can not get the power limit");
+                                continue;
+                            }
+                        }
+
+                        /*
+                         * When the Power Limit of sensors are different, BMC
+                         * indicates this is an error.
+                         */
+                        if (pwrLimit == 0)
+                        {
+                            pwrLimit = (uint16_t)dbusVal;
+                        }
+                        else if (pwrLimit != (uint16_t)dbusVal)
+                        {
+                            completeCode = ipmi::ccUnspecifiedError;
+                            break;
+                        }
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    completeCode = ipmi::ccUnspecifiedError;
+                    lg2::error("Can not parse power limit configuration data");
+                }
+            }
+        }
+    }
+
+    /*
+     * This platform does not support any method to get SoC power limit
+     */
+    if (!supportFlg)
+    {
+        completeCode = ipmi::ccCommandDisabled;
+    }
+
+    if (completeCode != ipmi::ccSuccess)
+    {
+        return ipmi::response(completeCode);
+    }
+
+    return ipmi::response(completeCode, (uint8_t)(pwrLimit >> 8),
+                          (uint8_t)(pwrLimit & 0xff));
+}
+
+/** @brief Implement Set DRAM Max Throttle Enable sensor
+ *
+ *  @param[in] ctx - shared_ptr to an IPMI context struct
+ *  @param[in] status - the status of sensor
+ *                      0x00: Disable
+ *                      0x01: Enable
+ *
+ *  @return IPMI completion code
+ *      - Competetion code:
+ *          0x00: Success
+ *          0xC7: Request Data length is invalid.
+ *          0xD5: The BMC could not send the data to the host.
+ *          0xD6: This platform does not support.
+ *          0xFF: An error occurs.
+ */
+static ipmi::RspType<> setDRAMMaxThrottleEnable(ipmi::Context::ptr ctx,
+                                                uint8_t status)
+{
+    ipmi::Cc completeCode = ipmi::ccSuccess;
+    bool supportFlg = false;
+
+    if ((status != 0x00) && (status != 0x01))
+    {
+        return ipmi::response(ipmi::ccUnspecifiedError);
+    }
+
+    /*
+     * The DRAM Max Throttle Enable option is configured in "DRAM" property
+     */
+    if (!powerLimitJsonData.is_discarded())
+    {
+        /*
+         * Depend on the platform, setting DRAM Max Throttle Enable can be
+         * implemented by different solutions such as PLDM, SCP ...
+         * This function could be updated when new method is provided.
+         */
+
+        /*
+         * Set DRAM Max Throttle Enable via PLDM's sensors
+         */
+        if ((powerLimitJsonData.contains("DRAM")) &&
+            (powerLimitJsonData.at("DRAM").contains("pldm")))
+        {
+            supportFlg = true;
+            auto pldmSensors = powerLimitJsonData.at("DRAM").at("pldm");
+
+            if (pldmSensors.is_array())
+            {
+                /*
+                 * Each PLDM sensor has 2 properties:
+                 *     - objectPath: D-bus object path
+                 *     - requiredFlag: this sensor is mandatory or not
+                 */
+                for (const auto& entity : pldmSensors)
+                {
+                    std::string ojctPath;
+                    bool flag = false;
+
+                    try
+                    {
+                        ojctPath = entity.at("objectPath").get<std::string>();
+                        flag = entity.at("requiredFlag").get<bool>();
+                    }
+                    catch (const std::exception& e)
+                    {
+                        lg2::error("Can not parse Json configuration data");
+                        completeCode = ipmi::ccUnspecifiedError;
+                        break;
+                    }
+
+                    boost::system::error_code ec = ipmi::setDbusProperty(
+                        ctx, pldmService, ojctPath.c_str(),
+                        pldmSensorValInterface, pldmSensorValPro,
+                        (double)status);
+
+                    /*
+                     * If the setting dbus property are fail and this is a
+                     * mandatory sensor then request will be stopped.
+                     */
+                    if (ec)
+                    {
+                        if (true == flag)
+                        {
+                            lg2::error(
+                                "Error: Can not set DRAM Max Throttle Enable");
+                            completeCode = ipmi::ccCommandNotAvailable;
+                            break;
+                        }
+                        else
+                        {
+                            lg2::info(
+                                "Info: Can not set DRAM Max Throttle Enable");
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * This platform does not support any method to set DRAM Max Throttle Enable
+     */
+    if (!supportFlg)
+    {
+        completeCode = ipmi::ccCommandDisabled;
+    }
+
+    return ipmi::response(completeCode);
+}
+
+/** @brief Implement get DRAM Max Throttle Enable command
+ *
+ *  @param ctx - shared_ptr to an IPMI context struct
+ *
+ *  @return IPMI completion code plus response data
+ *      - Competetion code:
+ *          0x00: Success
+ *          0xD5: The BMC could not send the data to the host.
+ *          0xD6: This platform does not support.
+ *          0xFF: An error occurs.
+ *      - Current DRAM Max Throttle Enale status
+ *          0x00: Disable
+ *          0x01: Enable
+ */
+static ipmi::RspType<uint8_t> getDRAMMaxThrottleEnable(ipmi::Context::ptr ctx)
+{
+    ipmi::Cc completeCode = ipmi::ccSuccess;
+    std::optional<uint8_t> dramStatus = std::nullopt;
+    bool supportFlg = false;
+
+    /*
+     * The DRAM MAX Throttle Enable option is configured in "DRAM" property
+     */
+    if (!powerLimitJsonData.is_discarded())
+    {
+        /*
+         * Depend on the platform, Getting DRAM Max Throttle Enable can be
+         * implemented by different solutions such as PLDM, SCP ...
+         * This function could be updated when new method is provided.
+         */
+
+        /*
+         * Get DRAM Max Throttle Enable via PLDM's sensors
+         */
+        if ((powerLimitJsonData.contains("DRAM")) &&
+            (powerLimitJsonData.at("DRAM").contains("pldm")))
+        {
+            supportFlg = true;
+            auto pldmSensors = powerLimitJsonData.at("DRAM").at("pldm");
+
+            if (pldmSensors.is_array())
+            {
+                /*
+                 * Each PLDM sensor has 2 properties:
+                 *     - objectPath: D-bus object path
+                 *     - requiredFlag: this sensor is mandatory or not
+                 */
+                for (const auto& entity : pldmSensors)
+                {
+                    std::string ojctPath;
+                    bool flag = false;
+
+                    try
+                    {
+                        ojctPath = entity.at("objectPath").get<std::string>();
+                        flag = entity.at("requiredFlag").get<bool>();
+                    }
+                    catch (const std::exception& e)
+                    {
+                        lg2::error("Can not parse Json configuration data");
+                        completeCode = ipmi::ccUnspecifiedError;
+                        break;
+                    }
+
+                    double dbusVal = 0;
+                    boost::system::error_code ec = ipmi::getDbusProperty(
+                        ctx, pldmService, ojctPath.c_str(),
+                        pldmSensorValInterface, pldmSensorValPro, dbusVal);
+
+                    /*
+                     * If the setting dbus property are fail and this is a
+                     * mandatory sensor then request will be stopped.
+                     */
+                    if (ec)
+                    {
+                        if (true == flag)
+                        {
+                            lg2::error(
+                                "Error: Can not get DRAM Max Throttle Enable");
+                            completeCode = ipmi::ccCommandNotAvailable;
+                            break;
+                        }
+                        else
+                        {
+                            lg2::info(
+                                "Info: Can not get DRAM Max Throttle Enable");
+                            continue;
+                        }
+                    }
+
+                    /*
+                     * When the status of sensors are different, BMC
+                     * indicates this is an error.
+                     */
+                    if (dramStatus == std::nullopt)
+                    {
+                        dramStatus = (uint8_t)dbusVal;
+                    }
+                    else if (dramStatus != (uint8_t)dbusVal)
+                    {
+                        completeCode = ipmi::ccUnspecifiedError;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * This platform does not support any method to get DRAM MAX Throttle Enable
+     */
+    if (!supportFlg)
+    {
+        completeCode = ipmi::ccCommandDisabled;
+    }
+
+    if (completeCode != ipmi::ccSuccess)
+    {
+        return ipmi::response(completeCode);
+    }
+
+    return ipmi::response(completeCode, dramStatus.value());
+}
+
+/** @brief Implements Ampere IPMI OEM Command Enable/Disable Scandump mode
+ *
+ *  @param mode - 1 : Enable Scandump mode
+ *              - 0 : Disable Scandump mode
+ *
+ *  @returns IPMI completion code: 0x00: Success
+ *                                 0xD6: This platform does not support
+ *                                 0xFF: An error occurs
+ */
+ipmi::RspType<> ipmiSetScandumpMode(uint8_t mode)
+{
+    std::string cmd;
+
+    /* Check ampere_scandump_mode.sh script is exist */
+    if (checkScandumpModeScriptExist() == fileNotExists)
+    {
+        lg2::error("Error: ampere_scandump_mode.sh "
+                   "script does not exist");
+        return ipmi::response(ipmi::ccCommandDisabled);
+    }
+
+    if (mode == scandump::mode::enable)
+    {
+        cmd = scandump::script + " enable";
+    }
+    else if (mode == scandump::mode::disable)
+    {
+        cmd = scandump::script + " disable";
+    }
+    else
+    {
+        lg2::error("Error: Invalid mode");
+        return ipmi::response(ipmi::ccUnspecifiedError);
+    }
+
+    /* Call ampere_scandump_mode.sh script to trigger scandump mode */
+    if (system(cmd.c_str()) == -1)
+    {
+        lg2::error("Can not set scandump mode");
+        return ipmi::response(ipmi::ccUnspecifiedError);
+    }
+
+    return ipmi::responseSuccess();
+}
+
+/** @brief Implements Ampere IPMI OEM Command to get Scandump mode status
+ *
+ *  @returns - IPMI completion code: 0x00: Success
+ *                                 0xD6: This platform does not support
+ *                                 0xFF: An error occurs
+ *           - Current Scan Dump mode state: 0x00: Disable, 0x01: Enabled
+ */
+ipmi::RspType<uint8_t> ipmiGetScandumpMode()
+{
+    std::string cmd;
+    int scandumpStt;
+
+    /* Check ampere_scandump_mode.sh script is exist */
+    if (checkScandumpModeScriptExist() == fileNotExists)
+    {
+        lg2::error("Error: ampere_scandump_mode.sh "
+                   "script does not exist");
+        return ipmi::response(ipmi::ccCommandDisabled);
+    }
+
+    cmd = scandump::script + " getstatus";
+    /* Call ampere_scandump_mode.sh script to get scandump mode status */
+    scandumpStt = system(cmd.c_str());
+    if (scandumpStt == -1)
+    {
+        lg2::error("Can not get scandump mode");
+        return ipmi::response(ipmi::ccUnspecifiedError);
+    }
+    if (WEXITSTATUS(scandumpStt) == scandump::mode::enable)
+    {
+        /* Scandump mode is enabled */
+        return ipmi::responseSuccess(scandump::mode::enable);
+    }
+    else
+    {
+        /* Scandump mode is disabled */
+        return ipmi::responseSuccess(scandump::mode::disable);
+    }
+}
+
+/** @brief Implements set ext vref command
+ *
+ *  @param[in] upper - Ext Vref value (upper)
+ *  @param[in] lower - Ext Vref value (lower)
+ *
+ *  @returns IPMI completion code:
+ *             - 0x00: Success
+ *             - 0xC1: Command not supported on current platform
+ *             - 0xCC: Invalid data field in Request
+ *             - 0xD5: Command not available while chassis power is on
+ *             - 0xFF: Unspecified error
+ */
+ipmi::RspType<uint8_t> ipmiSetExtVref(uint8_t upper, uint8_t lower)
+{
+    std::string cmd;
+    uint16_t usrSetting = (upper << 8) | lower;
+    std::string extVrefStr = std::to_string(usrSetting);
+    int stt;
+
+    /* Check extVrefScript script is exist */
+    if (access(extVref::script.c_str(), F_OK | X_OK))
+    {
+        lg2::error("Error: Command not supported on current platform");
+        return ipmi::responseInvalidCommand();
+    }
+
+    cmd = extVref::script + " " + extVrefStr;
+    stt = system(cmd.c_str());
+    if (WEXITSTATUS(stt) == extVref::errorCodes::cmdNotSupported)
+    {
+        lg2::error("Error: Command not supported on current platform");
+        return ipmi::responseInvalidCommand();
+    }
+    else if (WEXITSTATUS(stt) == extVref::errorCodes::invalidVref)
+    {
+        lg2::error("Error: Invalid data field in request");
+        return ipmi::responseInvalidFieldRequest();
+    }
+    else if (WEXITSTATUS(stt) == extVref::errorCodes::cmdInvalid4HostOn)
+    {
+        lg2::error("Error: Command not available while chassis power is on");
+        return ipmi::responseCommandNotAvailable();
+    }
+    else if (WEXITSTATUS(stt) == responseError)
+    {
+        lg2::error("Error: Unspecified");
+        return ipmi::responseUnspecifiedError();
+    }
+    else
+    {
+        return ipmi::responseSuccess(responseEnabled);
+    }
 }
 
 void registerOEMFunctions() __attribute__((constructor));
 void registerOEMFunctions()
 {
-    ipmi::registerHandler(ipmi::prioOemBase, ipmi::ampere::netFnAmpere,
-                          ipmi::general::cmdSyncRtcTime, ipmi::Privilege::User,
-                          ipmiSyncRTCTimeToBMC);
+    /*
+     * Parse power limit configuration
+     */
+    parsePowerLimitCfg();
 
+    ipmi::registerHandler(ipmi::prioOemBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSyncRtcTime, ipmi::Privilege::Admin,
+                          ipmiSyncRTCTimeToBMC);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdUartSW, ipmi::Privilege::Admin,
+                          ipmiDocmdConfigureUartSwitch);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdScpRead, ipmi::Privilege::User,
+                          ipmiDocmdScpReadRegisterMap);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdScpWrite, ipmi::Privilege::Admin,
+                          ipmiDocmdScpWriteRegisterMap);
     ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
                           ipmi::general::cmdEditBmcMacAdr,
-                          ipmi::Privilege::User, ipmiDocmdSetMacAddress);
+                          ipmi::Privilege::Admin, ipmiDocmdSetMacAddress);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdGetFanControlStatus,
+                          ipmi::Privilege::User, ipmiGetFanControlStatus);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetFanControlStatus,
+                          ipmi::Privilege::Admin, ipmiSetFanControlStatus);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetFanSpeed, ipmi::Privilege::Admin,
+                          ipmiSetFanSpeed);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetFWInbandUpdateStatus,
+                          ipmi::Privilege::Admin, ipmiSetFWInbandUpdateStatus);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetHostFWRevision,
+                          ipmi::Privilege::Admin, ipmiSetHostFWRevision);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdTriggerHostFWCrashDump,
+                          ipmi::Privilege::Admin, ipmiTriggerHostFWCrashDump);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetSoCPowerLimit,
+                          ipmi::Privilege::Admin, setSoCPowerLimit);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdGetSoCPowerLimit,
+                          ipmi::Privilege::Admin, getSoCPowerLimit);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetDRAMMaxThrottleEnable,
+                          ipmi::Privilege::Admin, setDRAMMaxThrottleEnable);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdGetDRAMMaxThrottleEnable,
+                          ipmi::Privilege::Admin, getDRAMMaxThrottleEnable);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetScandumpmode,
+                          ipmi::Privilege::Admin, ipmiSetScandumpMode);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdGetScandumpmode,
+                          ipmi::Privilege::Admin, ipmiGetScandumpMode);
+    ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
+                          ipmi::general::cmdSetExtVref, ipmi::Privilege::Admin,
+                          ipmiSetExtVref);
 }
