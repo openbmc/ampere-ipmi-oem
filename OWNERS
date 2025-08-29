@@ -32,10 +32,10 @@
 # data within them will be kept sorted.
 
 owners:
-- thubanguyen
+- thu@os.amperecomputing.com
 
 reviewers:
-- thangtran
+- thuutran@amperecomputing.com
 
 matchers:
 
