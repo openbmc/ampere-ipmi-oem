@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2021 Ampere Computing LLC
+ * Copyright (c) 2018-2025 Ampere Computing LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,10 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 #pragma once
+
 #include <ipmid/api.hpp>
 #include <sdbusplus/message.hpp>
 #include <sdbusplus/server/interface.hpp>
+
+#include <cstdint>
+#include <vector>
 
 struct IpmbResponse
 {
@@ -43,15 +48,15 @@ struct IpmbResponse
  */
 class Bridging
 {
-  public:
-    Bridging() = default;
-    std::size_t getResponseQueueSize();
+    public:
+        Bridging() = default;
+        std::size_t getResponseQueueSize();
 
-    void clearResponseQueue();
-    void insertMessageInQueue(IpmbResponse msg);
-    IpmbResponse getMessageFromQueue();
-    void eraseMessageFromQueue();
+        void clearResponseQueue();
+        void insertMessageInQueue(IpmbResponse msg);
+        IpmbResponse getMessageFromQueue();
+        void eraseMessageFromQueue();
 
-  private:
-    std::vector<IpmbResponse> responseQueue;
+    private:
+        std::vector<IpmbResponse> responseQueue;
 };
