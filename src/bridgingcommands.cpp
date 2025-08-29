@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2021 Ampere Computing LLC
+ * Copyright (c) 2018-2025 Ampere Computing LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,15 +17,13 @@
 #include <bridgingcommands.hpp>
 #include <ipmid/api.hpp>
 #include <ipmid/utils.hpp>
-#include <phosphor-logging/log.hpp>
+#include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus.hpp>
 #include <sdbusplus/bus/match.hpp>
 #include <sdbusplus/message.hpp>
 #include <user_channel/channel_layer.hpp>
 
-#include <bitset>
-#include <cstring>
-#include <vector>
+#include <cstdint>
 
 static Bridging bridging;
 static bool eventMessageBufferFlag = false;
@@ -56,23 +54,19 @@ std::size_t Bridging::getResponseQueueSize()
 }
 
 /** @brief This command is used to flush unread data from the receive
- *   message queue
+ *         message queue.
+ *
+ *  @param ctx             - shared_ptr to an IPMI context struct
  *  @param receiveMessage  - clear receive message queue
  *  @param eventMsgBufFull - clear event message buffer full
  *  @param reserved2       - reserved bit
- *  @param watchdogTimeout - clear watchdog pre-timeout interrupt flag
  *  @param reserved1       - reserved bit
- *  @param oem0            - clear OEM 0 data
- *  @param oem1            - clear OEM 1 data
- *  @param oem2            - clear OEM 2 data
 
  *  @return IPMI completion code on success
  */
-ipmi::RspType<> ipmiAppClearMessageFlags(ipmi::Context::ptr ctx,
-                                         bool receiveMessage,
-                                         bool eventMsgBufFull, bool reserved2,
-                                         bool, bool reserved1,
-                                         bool, bool, bool)
+ipmi::RspType<> ipmiAppClearMessageFlags(
+    ipmi::Context::ptr ctx, bool receiveMessage, bool eventMsgBufFull,
+    bool reserved2, bool, bool reserved1, bool, bool, bool)
 {
     ipmi::ChannelInfo chInfo;
 
@@ -82,17 +76,16 @@ ipmi::RspType<> ipmiAppClearMessageFlags(ipmi::Context::ptr ctx,
     }
     catch (sdbusplus::exception_t& e)
     {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "ipmiAppClearMessageFlags: Failed to get Channel Info",
-            phosphor::logging::entry("MSG: %s", e.description()));
+        lg2::error(
+            "ipmiAppClearMessageFlags: Failed to get Channel Info MSG: {ERROR}",
+            "ERROR", e);
         return ipmi::responseUnspecifiedError();
     }
     if (chInfo.mediumType !=
         static_cast<uint8_t>(ipmi::EChannelMediumType::smbusV20))
     {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "ipmiAppClearMessageFlags: Error - supported only in SSIF "
-            "interface");
+        lg2::error("ipmiAppClearMessageFlags: Error - supported only in SSIF "
+                   "interface");
         return ipmi::responseCommandNotAvailable();
     }
 
