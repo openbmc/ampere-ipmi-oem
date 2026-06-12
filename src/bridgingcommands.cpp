@@ -68,11 +68,9 @@ std::size_t Bridging::getResponseQueueSize()
 
  *  @return IPMI completion code on success
  */
-ipmi::RspType<> ipmiAppClearMessageFlags(ipmi::Context::ptr ctx,
-                                         bool receiveMessage,
-                                         bool eventMsgBufFull, bool reserved2,
-                                         bool, bool reserved1,
-                                         bool, bool, bool)
+ipmi::RspType<> ipmiAppClearMessageFlags(
+    ipmi::Context::ptr ctx, bool receiveMessage, bool eventMsgBufFull,
+    bool reserved2, bool, bool reserved1, bool, bool, bool)
 {
     ipmi::ChannelInfo chInfo;
 

@@ -21,6 +21,7 @@
 #include <ipmid/types.hpp>
 #include <ipmid/utils.hpp>
 #include <phosphor-logging/log.hpp>
+#include <sdbusplus/message/native_types.hpp>
 
 #include <cstdlib>
 
@@ -30,7 +31,7 @@ using BasicVariantType =
     std::variant<std::vector<std::string>, std::string, int64_t, uint64_t,
                  double, int32_t, uint32_t, int16_t, uint16_t, uint8_t, bool>;
 using FruObjectType = boost::container::flat_map<
-    sdbusplus::message::object_path,
+    sdbusplus::object_path,
     boost::container::flat_map<
         std::string,
         boost::container::flat_map<std::string, BasicVariantType>>>;
@@ -57,7 +58,7 @@ static inline auto responseFailure()
 [[maybe_unused]] static bool getBaseBoardFRUAddr(uint8_t& busIdx, uint8_t& addr)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = nullptr;
     FruObjectType fruObjects;
 
     /*
@@ -71,10 +72,10 @@ static inline auto responseFailure()
         sd_bus_unref(bus);
         return false;
     }
-    sdbusplus::bus::bus dbus(bus);
-    auto mapperCall = dbus.new_method_call(fruDeviceServiceName, "/",
-                                           "org.freedesktop.DBus.ObjectManager",
-                                           "GetManagedObjects");
+    sdbusplus::bus_t dbus(bus);
+    auto mapperCall = dbus.new_method_call(
+        fruDeviceServiceName, "/", "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects");
 
     try
     {
@@ -135,7 +136,7 @@ static bool getRawFruData(uint8_t busIdx, uint8_t addr,
                           std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = nullptr;
     int ret = sd_bus_default_system(&bus);
 
     if (ret < 0)
@@ -146,7 +147,7 @@ static bool getRawFruData(uint8_t busIdx, uint8_t addr,
     }
     else
     {
-        sdbusplus::bus::bus dbus(bus);
+        sdbusplus::bus_t dbus(bus);
         auto MapperCall = dbus.new_method_call(
             fruDeviceServiceName, "/xyz/openbmc_project/FruDevice",
             "xyz.openbmc_project.FruDeviceManager", "GetRawFru");
@@ -262,7 +263,7 @@ static bool writeFruData(uint8_t busIdx, uint8_t addr,
                          std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
-    sd_bus *bus = nullptr;
+    sd_bus* bus = nullptr;
     int ret = sd_bus_default_system(&bus);
 
     if (ret < 0)
@@ -273,7 +274,7 @@ static bool writeFruData(uint8_t busIdx, uint8_t addr,
     }
     else
     {
-        sdbusplus::bus::bus dbus(bus);
+        sdbusplus::bus_t dbus(bus);
         auto MapperCall = dbus.new_method_call(
             fruDeviceServiceName, "/xyz/openbmc_project/FruDevice",
             "xyz.openbmc_project.FruDeviceManager", "WriteFru");
@@ -311,8 +312,9 @@ std::string exec(const char* cmd)
     try
     {
         /* Reads a line from the specified stream and stores it */
-        while (fgets(buffer, sizeof buffer, pipe) != nullptr) {
-          result += buffer;
+        while (fgets(buffer, sizeof buffer, pipe) != nullptr)
+        {
+            result += buffer;
         }
     }
     catch (...)
