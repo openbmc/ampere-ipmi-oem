@@ -30,7 +30,7 @@ using BasicVariantType =
     std::variant<std::vector<std::string>, std::string, int64_t, uint64_t,
                  double, int32_t, uint32_t, int16_t, uint16_t, uint8_t, bool>;
 using FruObjectType = boost::container::flat_map<
-    sdbusplus::message::object_path,
+    sdbusplus::object_path,
     boost::container::flat_map<
         std::string,
         boost::container::flat_map<std::string, BasicVariantType>>>;
