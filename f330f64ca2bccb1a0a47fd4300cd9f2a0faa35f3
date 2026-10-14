@@ -1,0 +1,9 @@
+Verified+1: OpenBMC CI <openbmcbump-ci@yahoo.com>
+Code-Review+1: Hieu Huynh <hieuh@os.amperecomputing.com>
+Code-Review+2: Thu Nguyen <thu@os.amperecomputing.com>
+Submitted-by: Alexander <alexander.hansen@9elements.com>
+Submitted-at: Wed, 14 Oct 2026 11:25:43 +0000
+Reviewed-on: https://gerrit.openbmc.org/c/openbmc/ampere-ipmi-oem/+/91256
+Comments-Total: 7
+Project: openbmc/ampere-ipmi-oem
+Branch: refs/heads/master
