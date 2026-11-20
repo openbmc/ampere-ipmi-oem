@@ -55,7 +55,8 @@ static inline auto responseFailure()
  *  @param - busIdx, address of I2C device
  *  @returns - true if successfully, false if fail
  */
-[[maybe_unused]] static bool getBaseBoardFRUAddr(uint8_t& busIdx, uint8_t& addr)
+[[maybe_unused]] static bool getBaseBoardFRUAddr(uint16_t& busIdx,
+                                                 uint8_t& addr)
 {
     bool retVal = false;
     sd_bus* bus = nullptr;
@@ -114,7 +115,7 @@ static inline auto responseFailure()
                     (busProperty != fruDeviceInf->second.end()) &&
                     (addrProperty != fruDeviceInf->second.end()))
                 {
-                    busIdx = (uint8_t)std::get<uint32_t>(busProperty->second);
+                    busIdx = (uint16_t)std::get<uint32_t>(busProperty->second);
                     addr = (uint8_t)std::get<uint32_t>(addrProperty->second);
                     retVal = true;
                     break;
@@ -132,7 +133,7 @@ static inline auto responseFailure()
  *         - fruData: data have been read
  *  @returns - true if successfully, false if fail
  */
-static bool getRawFruData(uint8_t busIdx, uint8_t addr,
+static bool getRawFruData(uint16_t busIdx, uint8_t addr,
                           std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
@@ -259,7 +260,7 @@ static bool updateMACAddrInFRU(std::vector<uint8_t>& fruData,
  *         - fruData: FRU data
  *  @returns - true if successfully, false if fail
  */
-static bool writeFruData(uint8_t busIdx, uint8_t addr,
+static bool writeFruData(uint16_t busIdx, uint8_t addr,
                          std::vector<uint8_t>& fruData)
 {
     bool retVal = false;
@@ -375,7 +376,7 @@ ipmi::RspType<> ipmiSyncRTCTimeToBMC()
 ipmi::RspType<uint8_t> ipmiDocmdSetMacAddress(std::vector<uint8_t> macAddress)
 {
     std::vector<uint8_t> fruData;
-    uint8_t busIdx = 0;
+    uint16_t busIdx = 0;
     uint8_t addrss = 0;
 
     if (macAddress.size() != 6)
