@@ -423,10 +423,10 @@ void registerOEMFunctions() __attribute__((constructor));
 void registerOEMFunctions()
 {
     ipmi::registerHandler(ipmi::prioOemBase, ipmi::ampere::netFnAmpere,
-                          ipmi::general::cmdSyncRtcTime, ipmi::Privilege::User,
+                          ipmi::general::cmdSyncRtcTime, ipmi::Privilege::Admin,
                           ipmiSyncRTCTimeToBMC);
 
     ipmi::registerHandler(ipmi::prioOpenBmcBase, ipmi::ampere::netFnAmpere,
                           ipmi::general::cmdEditBmcMacAdr,
-                          ipmi::Privilege::User, ipmiDocmdSetMacAddress);
+                          ipmi::Privilege::Admin, ipmiDocmdSetMacAddress);
 }
