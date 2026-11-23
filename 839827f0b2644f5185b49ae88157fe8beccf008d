@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "0109d868_8518b2e3",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1000992
+      },
+      "writtenOn": "2026-11-23T07:15:24Z",
+      "side": 1,
+      "message": "Appreciate the update. Looks good to me. +1.\nThanks.",
+      "revId": "839827f0b2644f5185b49ae88157fe8beccf008d",
+      "serverId": "adbd0a64-1f21-4d83-b585-671fe73cb6e4"
+    }
+  ]
+}
