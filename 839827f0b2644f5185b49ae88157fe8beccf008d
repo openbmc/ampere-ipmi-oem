@@ -33,6 +33,24 @@
       "message": "The patch set looks good to me. Just have minor comment.\nInclude the link to \"entity-manager commit 213ee21f (\"Fru-device : Extended support for 16bit logic bus\")\" in the commit message.",
       "revId": "839827f0b2644f5185b49ae88157fe8beccf008d",
       "serverId": "adbd0a64-1f21-4d83-b585-671fe73cb6e4"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "8238fc65_355906ad",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1003113
+      },
+      "writtenOn": "2026-11-25T22:51:38Z",
+      "side": 1,
+      "message": "Done in patch set 2: the commit message now links the entity-manager commit as [1]. Thanks for the review.",
+      "parentUuid": "534c13fa_8e185408",
+      "revId": "839827f0b2644f5185b49ae88157fe8beccf008d",
+      "serverId": "adbd0a64-1f21-4d83-b585-671fe73cb6e4"
     }
   ]
 }
